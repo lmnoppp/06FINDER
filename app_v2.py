@@ -50,8 +50,8 @@ def ui_log(msg, level="INFO"):
         logger.info(msg)
 
 # =============== UI ===============
-st.set_page_config(page_title="Finder 06 — Agences Immo (Logs)", layout="wide")
-st.title("Mobiles 06 — Agences immobilières (Google Maps) — avec logs détaillés")
+st.set_page_config(page_title="Finder mobiles FR — (Logs)", layout="wide")
+st.title("Mobiles FR (06/07) — Google Maps — avec logs détaillés")
 
 with st.sidebar:
     st.subheader("Paramètres")
@@ -70,7 +70,7 @@ with st.sidebar:
         st.session_state.pop("API_KEY", None)
         st.experimental_rerun()
 
-    query = st.text_input("Requête", value="agence immobilière Lyon")
+    query = st.text_input("Requête (Maps normal)", value="agence immobilière Lyon")
     max_places = st.number_input("Nombre max de lieux à vérifier", min_value=10, max_value=200, value=60, step=10)
     center_lat = st.number_input("Latitude centre", value=45.764043, format="%.6f")
     center_lng = st.number_input("Longitude centre", value=4.835659, format="%.6f")
@@ -78,7 +78,7 @@ with st.sidebar:
     st.caption("⚠️ Chacun utilise sa propre clé. Rien n'est stocké ni logué.")
 
 col_main, col_logs = st.columns((2,1))
-run = st.button("Lancer la recherche (06 uniquement)")
+run = st.button("Lancer (mobiles FR : 06/07)")
 
 # =============== Net (requests + retry) ===============
 def build_session():
@@ -99,24 +99,39 @@ def build_session():
     s.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
     return s
 
-REGEX_06_ANY = re.compile(r'(?:\+33[\s\.\-]*6|06)(?:[\s\.\-]*\d{2}){4}')
+# ===== Mobiles FR : 06/07 (+33 6 / +33 7) =====
+REGEX_MOBILE_FR = re.compile(r'(?:\+33[\s\.\-]*[67]|0[67])(?:[\s\.\-]*\d{2}){4}')
 
-def norm_to_06(raw: str) -> str | None:
-    if not raw: return None
+def norm_to_mobile_fr(raw: str) -> str | None:
+    """Normalise en 06/07 (FR) à partir de 06/07, +336/+337, 336/337."""
+    if not raw:
+        return None
     s = re.sub(r'[^0-9+]', '', raw)
-    if s.startswith('+336'):
-        digits = s[3:]
-        return '0' + digits[:9] if len(digits) >= 9 else None
-    if s.startswith('06') and len(s) >= 10:
+
+    # +336XXXXXXXX / +337XXXXXXXX  ->  06XXXXXXXX / 07XXXXXXXX
+    if s.startswith('+336') or s.startswith('+337'):
+        digits = re.sub(r'\D', '', s[3:])
+        return ('0' + digits[:9]) if len(digits) >= 9 else None
+
+    # 336XXXXXXXX / 337XXXXXXXX (sans +)
+    if s.startswith('336') or s.startswith('337'):
+        digits = re.sub(r'\D', '', s[3:])
+        return ('0' + digits[:9]) if len(digits) >= 9 else None
+
+    # 06XXXXXXXXXX / 07XXXXXXXXXX
+    if (s.startswith('06') or s.startswith('07')) and len(s) >= 10:
         return s[:10]
+
     return None
 
+# =============== Google APIs ===============
 def places_text_search(sess, api_key: str, query: str, center: tuple[float,float], radius: int, wanted: int):
+    """Text Search 'Maps normal' : pas de type imposé → suit la requête telle quelle."""
     url = "https://maps.googleapis.com/maps/api/place/textsearch/json"
     params = {
         "key": api_key, "query": query,
         "location": f"{center[0]},{center[1]}",
-        "radius": radius, "type": "real_estate_agency",
+        "radius": radius,
         "language": "fr",
     }
     results, page, next_token = [], 0, None
@@ -170,7 +185,7 @@ def place_details(sess, api_key: str, place_id: str):
         ui_log(f"[DETAILS][ERR] place_id={place_id[:10]}... | {type(e).__name__}: {e}", "ERR")
         return {}
 
-def scrape_site_for_06(sess, url: str) -> str | None:
+def scrape_site_for_mobile_fr(sess, url: str) -> str | None:
     from urllib.parse import urlparse
     try:
         netloc = urlparse(url).netloc.lower()
@@ -181,15 +196,16 @@ def scrape_site_for_06(sess, url: str) -> str | None:
         if r.status_code != 200:
             ui_log(f"[SCRAPE] HTTP {r.status_code} {url}", "WARN")
             return None
-        m = REGEX_06_ANY.search(r.text)
+        m = REGEX_MOBILE_FR.search(r.text)
         if m:
-            num = norm_to_06(m.group(0))
+            num = norm_to_mobile_fr(m.group(0))
             if num:
                 return num
     except Exception as e:
         ui_log(f"[SCRAPE][ERR] {url} | {type(e).__name__}: {e}", "ERR")
     return None
 
+# =============== RUN ===============
 if run:
     with col_logs:
         st.subheader("Logs (live)")
@@ -211,7 +227,6 @@ if run:
             st.write(f"Résultats Maps bruts: **{len(places)}**")
 
         rows, seen = [], set()
-        stats = {"checked": 0, "hits": 0, "search_err": 0, "details_err": 0, "scrape_err": 0}
         progress = col_main.progress(0)
 
         for i, p in enumerate(places, 1):
@@ -228,16 +243,16 @@ if run:
             addr = det.get("formatted_address", "")
 
             found, src = None, ""
-            # via API
-            for cand in (fphone, iphone):
-                n = norm_to_06(cand)
+            # via API (formatted/international)
+            for cand in (iphone, fphone):
+                n = norm_to_mobile_fr(cand)
                 if n:
                     found = n; src = "Google Maps"
                     ui_log(f"[HIT] {name} | {n} | via API", "INFO")
                     break
             # via site
             if not found and website:
-                n = scrape_site_for_06(sess, website)
+                n = scrape_site_for_mobile_fr(sess, website)
                 if n:
                     found = n; src = website
                     ui_log(f"[HIT] {name} | {n} | via site {website}", "INFO")
@@ -246,12 +261,10 @@ if run:
                 key = (name.lower(), found)
                 if key not in seen:
                     seen.add(key)
-                    rows.append({"Agence": name, "Téléphone (06)": found, "Adresse": addr, "Source": src})
-                    stats["hits"] += 1
+                    rows.append({"Agence": name, "Téléphone (06/07)": found, "Adresse": addr, "Source": src})
 
-            stats["checked"] += 1
             if i % 5 == 0:
-                ui_log(f"[PROGRESS] vérifiés={i}/{len(places)} | hits_06={stats['hits']}", "DEBUG")
+                ui_log(f"[PROGRESS] vérifiés={i}/{len(places)} | hits={len(rows)}", "DEBUG")
 
             progress.progress(i/len(places))
             log_box.text("\n".join(st.session_state.ui_logs[-600:]))
@@ -261,15 +274,15 @@ if run:
         # Affichage résultats
         with col_main:
             if not rows:
-                st.warning("Aucun 06 trouvé.")
+                st.warning("Aucun mobile FR (06/07) trouvé.")
             else:
                 df = pd.DataFrame(rows).sort_values(by=["Agence"])
-                st.dataframe(df, use_container_width=True)
+                st.dataframe(df, width='stretch')
                 csv = df.to_csv(index=False).encode("utf-8")
-                st.download_button("Télécharger CSV", data=csv, file_name="agences_06.csv", mime="text/csv")
+                st.download_button("Télécharger CSV", data=csv, file_name="mobiles_fr_06_07.csv", mime="text/csv")
 
         # Récapitulatif
-        ui_log(f"[END] vérifiés={stats['checked']} | hits_06={stats['hits']}", "INFO")
+        ui_log(f"[END] vérifiés={len(places)} | hits={len(rows)}", "INFO")
         log_box.text("\n".join(st.session_state.ui_logs[-600:]))
 
         with col_logs:
